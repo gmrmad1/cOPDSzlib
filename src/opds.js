@@ -143,11 +143,24 @@ function openSearchDescription(baseUrl) {
 /**
  * Build a single book entry XML with optional multi-format download links
  */
+/**
+ * LibGen's search table carries the small cover only ("..._small.jpg"). The full picture sits
+ * at the same path without that suffix, so a reader showing a large cover gets the real one.
+ */
+function fullCoverUrl(coverUrl) {
+  if (!coverUrl) return '';
+  return coverUrl.replace(/_small(\.[A-Za-z0-9]+)$/, '$1');
+}
+
 function bookEntry({ book, baseUrl, now, formats }) {
   const mainMime = EXTENSION_MIME[book.extension] || 'application/octet-stream';
   const dlUrl = `${baseUrl}${book.download}?ext=${book.extension}&id=${book.id}`;
-  const coverProxy = book.coverUrl || book.cover_url
-    ? `${baseUrl}/opds/cover?url=${encodeURIComponent(book.coverUrl || book.cover_url)}`
+  const rawCover = book.coverUrl || book.cover_url;
+  const coverProxy = rawCover
+    ? `${baseUrl}/opds/cover?url=${encodeURIComponent(rawCover)}`
+    : '';
+  const fullCoverProxy = rawCover
+    ? `${baseUrl}/opds/cover?url=${encodeURIComponent(fullCoverUrl(rawCover))}`
     : '';
 
   // Summary
@@ -193,7 +206,7 @@ function bookEntry({ book, baseUrl, now, formats }) {
     ${book.extension ? `<dc:format>${escapeXml(book.extension.toLowerCase())}</dc:format>` : ''}
     ${book.extension ? `<category term="format:${escapeXml(book.extension.toLowerCase())}" label="${escapeXml(book.extension.toUpperCase())}" />` : ''}
     ${book.filesize ? `<category term="size:${escapeXml(book.filesize)}" label="${escapeXml(book.filesize)}" />` : ''}
-    ${coverProxy ? `<link rel="http://opds-spec.org/image" href="${coverProxy}" type="image/jpeg" />` : ''}
+    ${fullCoverProxy ? `<link rel="http://opds-spec.org/image" href="${fullCoverProxy}" type="image/jpeg" />` : ''}
     ${coverProxy ? `<link rel="http://opds-spec.org/image/thumbnail" href="${coverProxy}" type="image/jpeg" />` : ''}
     <link rel="http://opds-spec.org/acquisition"
           href="${escapeXml(dlUrl)}"

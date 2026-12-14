@@ -328,12 +328,24 @@ async function fetchCover(coverUrl) {
   if (coverUrl && !coverUrl.startsWith('http')) {
     coverUrl = `${LIBGEN_BASE}${coverUrl.startsWith('/') ? '' : '/'}${coverUrl}`;
   }
-  const res = await proxyFetch(coverUrl, {
+  const fetchOnce = (url) => proxyFetch(url, {
     headers: { ...DEFAULT_HEADERS, Referer: `${LIBGEN_BASE}/` },
     redirect: 'follow',
   });
-  if (!res.ok) throw new Error(`Cover fetch failed: ${res.status}`);
-  return res;
+
+  const res = await fetchOnce(coverUrl);
+  if (res.ok) return res;
+
+  // Not every book has a full-size cover: fall back to the small one rather than
+  // leaving the book without a picture.
+  const small = coverUrl.replace(/(\.[A-Za-z0-9]+)$/, '_small$1');
+  if (small !== coverUrl) {
+    try { await res.text(); } catch (_) { /* drain */ }
+    const retry = await fetchOnce(small);
+    if (retry.ok) return retry;
+    throw new Error(`Cover fetch failed: ${res.status}, small: ${retry.status}`);
+  }
+  throw new Error(`Cover fetch failed: ${res.status}`);
 }
 
 // ══════════════════════════════════════════════════════════════
