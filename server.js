@@ -53,6 +53,11 @@ app.use((req, _res, next) => {
 
 // ─── Health check / API info ──────────────────────────────────
 
+// Platform health checks probe this path; keep it dependency-free and fast.
+app.get('/health', (_req, res) => {
+  res.json({ status: 'ok', uptime: Math.floor(process.uptime()) });
+});
+
 app.get('/api/info', (_req, res) => {
   const stats = lib.getStats();
   res.json({
@@ -627,7 +632,7 @@ app.get('/dashboard', (_req, res) => {
 
 // ─── Start Server ─────────────────────────────────────────────
 
-app.listen(PORT, () => {
+app.listen(PORT, '0.0.0.0', () => {
   console.log(`
 ╔══════════════════════════════════════════════════════════════╗
 ║         Readest LibGen OPDS Bridge v4.0                     ║
