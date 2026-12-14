@@ -413,10 +413,10 @@ app.post('/api/library/add', (req, res) => {
 
 app.post('/api/library/remove', (req, res) => {
   const { bookId, status } = req.body;
-  if (!bookId || !status) return res.status(400).json({ error: 'bookId and status required' });
+  if (!bookId) return res.status(400).json({ error: 'bookId required (status optional: omit to remove from the library entirely)' });
 
-  lib.removeFromLibrary(bookId, status);
-  res.json({ success: true });
+  lib.removeFromLibrary(bookId, status || null);
+  res.json({ success: true, bookId, status: status || null, removedAll: !status });
 });
 
 app.post('/api/library/progress', (req, res) => {

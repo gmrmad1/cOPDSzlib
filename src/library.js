@@ -122,7 +122,17 @@ function addToLibrary(bookId, status = 'downloaded') {
 }
 
 function removeFromLibrary(bookId, status) {
-  getDb().prepare('DELETE FROM library WHERE book_id = ? AND status = ?').run(bookId, status);
+  const d = getDb();
+  if (status) {
+    d.prepare('DELETE FROM library WHERE book_id = ? AND status = ?').run(bookId, status);
+  } else {
+    // No status: the book leaves the library entirely
+    d.prepare('DELETE FROM library WHERE book_id = ?').run(bookId);
+  }
+}
+
+function getBookStatuses(bookId) {
+  return getDb().prepare('SELECT status FROM library WHERE book_id = ?').all(bookId).map((r) => r.status);
 }
 
 function updateProgress(bookId, progress) {
@@ -221,6 +231,7 @@ function getStats() {
 }
 
 module.exports = {
+  getBookStatuses,
   getDb,
   upsertBook,
   getBook,
@@ -230,7 +241,6 @@ module.exports = {
   getLibraryBooks,
   getLibraryCount,
   isInLibrary,
-  getBookStatuses: isInLibrary,
   logDownload,
   getDownloadHistory,
   getDownloadCount,
