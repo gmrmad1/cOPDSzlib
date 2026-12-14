@@ -401,22 +401,32 @@ app.get('/api/library', (req, res) => {
 });
 
 app.post('/api/library/add', (req, res) => {
-  const { bookId, status } = req.body;
+  const { bookId, status, title, author } = req.body;
   if (!bookId) return res.status(400).json({ error: 'bookId required' });
 
   const validStatuses = ['downloaded', 'reading', 'finished', 'want-to-read', 'favorite'];
   const s = validStatuses.includes(status) ? status : 'downloaded';
 
-  lib.addToLibrary(bookId, s);
-  res.json({ success: true, bookId, status: s });
+  try {
+    lib.addToLibrary(bookId, s, title, author);
+    res.json({ success: true, bookId, status: s });
+  } catch (err) {
+    console.error('[Library add]', err.message);
+    res.status(500).json({ error: `could not add book ${String(bookId).slice(0, 8)} as ${s}: ${err.message}` });
+  }
 });
 
 app.post('/api/library/remove', (req, res) => {
   const { bookId, status } = req.body;
   if (!bookId) return res.status(400).json({ error: 'bookId required (status optional: omit to remove from the library entirely)' });
 
-  lib.removeFromLibrary(bookId, status || null);
-  res.json({ success: true, bookId, status: status || null, removedAll: !status });
+  try {
+    lib.removeFromLibrary(bookId, status || null);
+    res.json({ success: true, bookId, status: status || null, removedAll: !status });
+  } catch (err) {
+    console.error('[Library remove]', err.message);
+    res.status(500).json({ error: `could not remove book ${String(bookId).slice(0, 8)}: ${err.message}` });
+  }
 });
 
 app.post('/api/library/progress', (req, res) => {

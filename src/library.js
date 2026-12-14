@@ -113,8 +113,12 @@ function getBook(bookId) {
 
 // ─── Library Operations ──────────────────────────────────────
 
-function addToLibrary(bookId, status = 'downloaded') {
+function addToLibrary(bookId, status = 'downloaded', title = '', author = '') {
   const d = getDb();
+  // A book marked before it was ever downloaded has no row of its own yet, and the
+  // library table refers to it: keep a minimal one so the action is not refused.
+  d.prepare('INSERT OR IGNORE INTO books (id, title, author) VALUES (?, ?, ?)')
+   .run(bookId, title || 'Unknown', author || '');
   d.prepare(`
     INSERT INTO library (book_id, status) VALUES (?, ?)
     ON CONFLICT(book_id, status) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
