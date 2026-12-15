@@ -1,5 +1,5 @@
 const express = require('express');
-const { Readable, Transform } = require('stream');
+const { Readable, Transform, Writable } = require('stream');
 const { pipeline } = require('stream/promises');
 const crypto = require('crypto');
 const path = require('path');
@@ -221,82 +221,183 @@ app.get('/libgen/dl/:md5', async (req, res) => {
       lib.logDownload({ id: bookId, title: 'Unknown', dl_path: `/libgen/dl/${md5}`, extension: ext });
     }
 
-    const upstream = await fetchDownload(md5);
+    // Client resume: the app retries with Range after a cut connection, so
+    // serve just the requested suffix (206) and let the client verify the
+    // whole-file MD5 itself. Without a Range, upstream cuts are resumed
+    // transparently below on the same client connection.
+    const rangeMatch = /^bytes=(\d+)-/.exec(req.headers.range || '');
+    const clientRangeStart = rangeMatch ? Number(rangeMatch[1]) : 0;
+
+    let upstream = await fetchDownload(md5, clientRangeStart);
 
     if (upstream.error) {
       console.error(`[Download Error] ${upstream.error}`);
       return res.status(502).json({ error: upstream.error, attempts: upstream.attempts || 1, md5 });
     }
 
-    const response = upstream.response;
+    let response = upstream.response;
+    const isPartial = clientRangeStart > 0 && response.status === 206;
 
     // Forward content headers
     const contentType = response.headers.get('content-type');
     const contentDisp = response.headers.get('content-disposition');
     const contentLen = response.headers.get('content-length');
+    const contentRange = response.headers.get('content-range');
 
     if (contentType) res.set('Content-Type', contentType);
-    if (contentDisp) {
-      res.set('Content-Disposition', contentDisp);
-    } else {
-      res.set('Content-Disposition', `attachment; filename="book.${ext}"`);
+    if (!isPartial) {
+      if (contentDisp) {
+        res.set('Content-Disposition', contentDisp);
+      } else {
+        res.set('Content-Disposition', `attachment; filename="book.${ext}"`);
+      }
+    }
+    if (isPartial) {
+      res.status(206);
+      if (contentRange) res.set('Content-Range', contentRange);
     }
     if (contentLen) res.set('Content-Length', contentLen);
 
     auth.trackDownload();
 
-    // Verify the bytes against the MD5 the book is indexed by, while streaming.
-    // On mismatch the connection is aborted so the client discards the file
-    // instead of saving a corrupt file as if it downloaded fine. pipeline()
-    // also propagates source, transform, and client-disconnect errors safely.
-    // Dynamic budget: sized from the Content-Length at the tier's floor
-    // bandwidth, so a large book on a throttled link gets the minutes it needs
-    // while a stalled stream is cut by the stall watchdog, not the clock.
-    const budget = downloadTimeoutBudget(contentLen);
-    console.log(`[Download] md5=${String(md5).slice(0, 8)} size=${contentLen || 'unknown'} floor=${budget.floorMbps}Mbit expected=${budget.expectedMs != null ? Math.round(budget.expectedMs / 1000) + 's' : 'n/a'} budget=${Math.round(budget.overallMs / 1000)}s stall=${Math.round(budget.stallMs / 1000)}s`);
+    // Total file size when known: the remaining length plus any suffix the
+    // client already holds, or the Content-Range total for a 206.
+    let totalBytes = null;
+    {
+      const n = Number(contentLen);
+      if (Number.isFinite(n) && n > 0) {
+        const m = /\/(\d+)$/.exec(contentRange || '');
+        totalBytes = isPartial && m ? Number(m[1]) : clientRangeStart + n;
+      }
+    }
 
+    // Verify the bytes against the MD5 the book is indexed by, while streaming.
+    // Partial (Range) responses cannot be verified here: their hash covers a
+    // suffix only, and the resuming client checks the complete file itself.
+    // Dynamic budget: sized from the length at the tier's floor bandwidth, so
+    // a large book on a throttled link gets the minutes it needs while a
+    // stalled stream is cut by the stall watchdog, not the clock.
+    const budget = downloadTimeoutBudget(contentLen);
+    console.log(`[Download] md5=${String(md5).slice(0, 8)} size=${contentLen || 'unknown'}${isPartial ? ` range=${clientRangeStart}-` : ''} floor=${budget.floorMbps}Mbit expected=${budget.expectedMs != null ? Math.round(budget.expectedMs / 1000) + 's' : 'n/a'} budget=${Math.round(budget.overallMs / 1000)}s stall=${Math.round(budget.stallMs / 1000)}s`);
+
+    const verifyMd5 = !isPartial;
+    const hash = verifyMd5 ? crypto.createHash('md5') : null;
     const startedAt = Date.now();
     let lastChunkAt = startedAt;
-    let bytesSeen = 0;
-    const hash = crypto.createHash('md5');
-    const hasher = new Transform({
-      transform(chunk, _enc, cb) {
-        lastChunkAt = Date.now();
-        bytesSeen += chunk.length;
-        hash.update(chunk);
-        cb(null, chunk);
-      },
-      flush(cb) {
-        const actual = hash.digest('hex');
-        if (actual.toLowerCase() !== String(md5).toLowerCase()) {
-          const error = new Error(`MD5 mismatch for md5=${md5}: expected ${String(md5).toLowerCase()}, got ${actual}`);
-          error.code = 'ERR_DOWNLOAD_MD5_MISMATCH';
-          console.error(`[Download] ${error.message} - aborting download`);
-          cb(error);
-          return;
-        }
-        console.log(`[Download] MD5 verified for md5=${md5}`);
-        cb();
-      },
-    });
+    let receivedTotal = isPartial ? clientRangeStart : 0;
+    let currentHasher = null;
 
+    const watchdogError = (code, message) => {
+      const error = new Error(message);
+      error.code = code;
+      return error;
+    };
     const watchdog = setInterval(() => {
       const now = Date.now();
+      if (!currentHasher || res.destroyed) return;
       if (now - lastChunkAt > budget.stallMs) {
-        const error = new Error(`download stalled: no bytes for ${Math.round((now - lastChunkAt) / 1000)}s after ${bytesSeen} byte(s) (md5=${String(md5).slice(0, 8)})`);
-        error.code = 'ERR_DOWNLOAD_STALL_TIMEOUT';
-        hasher.destroy(error);
+        currentHasher.destroy(watchdogError('ERR_DOWNLOAD_STALL_TIMEOUT',
+          `download stalled: no bytes for ${Math.round((now - lastChunkAt) / 1000)}s after ${receivedTotal} byte(s) (md5=${String(md5).slice(0, 8)})`));
       } else if (now - startedAt > budget.overallMs) {
-        const error = new Error(`download exceeded its dynamic budget of ${Math.round(budget.overallMs / 1000)}s after ${bytesSeen} byte(s) (md5=${String(md5).slice(0, 8)})`);
-        error.code = 'ERR_DOWNLOAD_TIMEOUT';
-        hasher.destroy(error);
+        currentHasher.destroy(watchdogError('ERR_DOWNLOAD_TIMEOUT',
+          `download exceeded its dynamic budget of ${Math.round(budget.overallMs / 1000)}s after ${receivedTotal} byte(s) (md5=${String(md5).slice(0, 8)})`));
       }
     }, 1000);
     watchdog.unref?.();
 
-    const readable = Readable.fromWeb(response.body);
+    // Writes into the client response without ending it: upstream segments
+    // resume under the same client connection. Recreated per segment, since
+    // pipeline() destroys its streams when a segment fails.
+    const makeResWriter = () => new Writable({
+      write(chunk, _enc, cb) {
+        if (res.write(chunk)) cb();
+        else res.once('drain', cb);
+      },
+      final(cb) { cb(); },
+    });
+
+    const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const maxResumes = (() => {
+      const v = Number.parseInt(process.env.DOWNLOAD_MAX_RESUMES || '', 10);
+      return Number.isFinite(v) && v >= 0 ? v : 10;
+    })();
+
     try {
-      await pipeline(readable, hasher, res);
+      let resumes = 0;
+      for (;;) {
+        let segmentError = null;
+        let incomplete = false;
+        const segHasher = new Transform({
+          transform(chunk, _enc, cb) {
+            lastChunkAt = Date.now();
+            receivedTotal += chunk.length;
+            if (hash) hash.update(chunk);
+            cb(null, chunk);
+          },
+          flush(cb) {
+            if (totalBytes != null && receivedTotal < totalBytes) {
+              incomplete = true;
+              return cb();
+            }
+            if (!hash) return cb();
+            const actual = hash.digest('hex');
+            if (actual.toLowerCase() !== String(md5).toLowerCase()) {
+              const error = new Error(`MD5 mismatch for md5=${md5}: expected ${String(md5).toLowerCase()}, got ${actual}`);
+              error.code = 'ERR_DOWNLOAD_MD5_MISMATCH';
+              console.error(`[Download] ${error.message} - aborting download`);
+              return cb(error);
+            }
+            console.log(`[Download] MD5 verified for md5=${md5}`);
+            return cb();
+          },
+        });
+        currentHasher = segHasher;
+        try {
+          await pipeline(Readable.fromWeb(response.body), segHasher, makeResWriter());
+        } catch (err) {
+          segmentError = err;
+        }
+        currentHasher = null;
+
+        if (!segmentError && !incomplete) break;
+        if (res.destroyed) throw segmentError || new Error('client disconnected');
+        if (segmentError && segmentError.code === 'ERR_DOWNLOAD_MD5_MISMATCH') throw segmentError;
+        if (segmentError && segmentError.code === 'ERR_DOWNLOAD_TIMEOUT') throw segmentError;
+        if (!verifyMd5) {
+          // Client-driven resume: hand the cut connection to the app, which
+          // retries with Range from the bytes it already holds.
+          throw segmentError || new Error(`upstream ended after ${receivedTotal} byte(s)`);
+        }
+        if (resumes >= maxResumes) {
+          throw segmentError || new Error(`upstream ended after ${receivedTotal} byte(s), resume attempts exhausted`);
+        }
+
+        resumes += 1;
+        const waitMs = Math.min(15000, 1000 * 2 ** (resumes - 1));
+        console.log(`[Download] resuming md5=${String(md5).slice(0, 8)} at byte ${receivedTotal} (resume ${resumes}/${maxResumes}) after ${segmentError ? segmentError.message : 'premature end'}`);
+        await sleepMs(waitMs);
+        if (res.destroyed) throw new Error('client disconnected during resume backoff');
+
+        // The resume fetch itself can hit upstream 503s: retry it a few times
+        // before giving up (the client can still resume on its own after that).
+        let resumed = await fetchDownload(md5, receivedTotal);
+        for (let fetchTry = 1; resumed.error && fetchTry <= 3; fetchTry++) {
+          console.log(`[Download] resume fetch failed (${resumed.error}), retrying`);
+          await sleepMs(Math.min(15000, 1000 * 2 ** fetchTry));
+          if (res.destroyed) throw new Error('client disconnected during resume backoff');
+          resumed = await fetchDownload(md5, receivedTotal);
+        }
+        if (resumed.error) {
+          throw new Error(`resume failed at byte ${receivedTotal}: ${resumed.error}`);
+        }
+        if (resumed.response.status !== 206) {
+          try { await resumed.response.text(); } catch (_) { /* drain */ }
+          throw new Error(`upstream ignored Range resume at byte ${receivedTotal} (HTTP ${resumed.response.status})`);
+        }
+        response = resumed.response;
+        lastChunkAt = Date.now();
+      }
+      res.end();
     } finally {
       clearInterval(watchdog);
     }

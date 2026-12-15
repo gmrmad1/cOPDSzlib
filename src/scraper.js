@@ -280,7 +280,7 @@ function downloadBackoffMs(attempt) {
  * @param {string} md5 - The book's MD5 hash
  * @returns {Promise<{response: Response|null, error: string|null}>}
  */
-async function fetchDownload(md5) {
+async function fetchDownload(md5, rangeStart = 0) {
   const short = String(md5 || '').slice(0, 8);
   let lastError = 'unknown error';
   let attemptsMade = 0;
@@ -294,6 +294,9 @@ async function fetchDownload(md5) {
         headers: { ...DEFAULT_HEADERS, Referer: `${LIBGEN_BASE}/ads.php?md5=${md5}` },
         redirect: 'follow',
       };
+      // Resume support: ask the CDN for the missing suffix only. Fresh ads-page
+      // link per attempt (above), since get.php keys are short-lived.
+      if (rangeStart > 0) downloadOptions.headers.Range = `bytes=${rangeStart}-`;
 
       // The custom dispatcher is for native fetch/Undici. The optional
       // node-fetch proxy path uses its configured proxy agent instead.
