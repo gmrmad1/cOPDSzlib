@@ -16,6 +16,7 @@ const {
   getProxyStatus,
   MIRRORS,
   LIBGEN_BASE,
+  downloadTimeoutBudget,
 } = require('./src/scraper');
 const {
   rootCatalog,
@@ -248,9 +249,20 @@ app.get('/libgen/dl/:md5', async (req, res) => {
     // On mismatch the connection is aborted so the client discards the file
     // instead of saving a corrupt file as if it downloaded fine. pipeline()
     // also propagates source, transform, and client-disconnect errors safely.
+    // Dynamic budget: sized from the Content-Length at the tier's floor
+    // bandwidth, so a large book on a throttled link gets the minutes it needs
+    // while a stalled stream is cut by the stall watchdog, not the clock.
+    const budget = downloadTimeoutBudget(contentLen);
+    console.log(`[Download] md5=${String(md5).slice(0, 8)} size=${contentLen || 'unknown'} floor=${budget.floorMbps}Mbit expected=${budget.expectedMs != null ? Math.round(budget.expectedMs / 1000) + 's' : 'n/a'} budget=${Math.round(budget.overallMs / 1000)}s stall=${Math.round(budget.stallMs / 1000)}s`);
+
+    const startedAt = Date.now();
+    let lastChunkAt = startedAt;
+    let bytesSeen = 0;
     const hash = crypto.createHash('md5');
     const hasher = new Transform({
       transform(chunk, _enc, cb) {
+        lastChunkAt = Date.now();
+        bytesSeen += chunk.length;
         hash.update(chunk);
         cb(null, chunk);
       },
@@ -268,8 +280,26 @@ app.get('/libgen/dl/:md5', async (req, res) => {
       },
     });
 
+    const watchdog = setInterval(() => {
+      const now = Date.now();
+      if (now - lastChunkAt > budget.stallMs) {
+        const error = new Error(`download stalled: no bytes for ${Math.round((now - lastChunkAt) / 1000)}s after ${bytesSeen} byte(s) (md5=${String(md5).slice(0, 8)})`);
+        error.code = 'ERR_DOWNLOAD_STALL_TIMEOUT';
+        hasher.destroy(error);
+      } else if (now - startedAt > budget.overallMs) {
+        const error = new Error(`download exceeded its dynamic budget of ${Math.round(budget.overallMs / 1000)}s after ${bytesSeen} byte(s) (md5=${String(md5).slice(0, 8)})`);
+        error.code = 'ERR_DOWNLOAD_TIMEOUT';
+        hasher.destroy(error);
+      }
+    }, 1000);
+    watchdog.unref?.();
+
     const readable = Readable.fromWeb(response.body);
-    await pipeline(readable, hasher, res);
+    try {
+      await pipeline(readable, hasher, res);
+    } finally {
+      clearInterval(watchdog);
+    }
   } catch (err) {
     console.error('[Download Error]', err.message);
     if (res.destroyed) return;

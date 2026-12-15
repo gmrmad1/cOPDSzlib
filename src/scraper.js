@@ -38,6 +38,48 @@ const downloadDispatcher = new Agent({
   bodyTimeout: DOWNLOAD_BODY_TIMEOUT_MS,
 });
 
+// ── Dynamic download timeouts ───────────────────────────────────
+// The hosting tier caps throughput (Deplexo free tier: 10 Mbit/s), so a fixed
+// overall deadline either kills large books mid-transfer or lets dead streams
+// hang for ages. Instead the overall budget is derived from the file size at a
+// conservative floor bandwidth, with a safety factor for slower-than-floor
+// averages. A separate stall watchdog (server.js) covers the inactivity case:
+// no bytes for DOWNLOAD_STALL_TIMEOUT_MS means the stream is dead, whatever
+// the size. Everything is env-overridable; DOWNLOAD_TIMEOUT_MS pins a fixed
+// overall budget (0/unset = dynamic).
+function envPositiveFloat(name, fallback) {
+  const v = Number.parseFloat(process.env[name] || '');
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+function envPositiveInt(name, fallback) {
+  const v = Number.parseInt(process.env[name] || '', 10);
+  return Number.isFinite(v) && v > 0 ? v : fallback;
+}
+
+const DOWNLOAD_FLOOR_MBPS = envPositiveFloat('DOWNLOAD_FLOOR_MBPS', 10);
+const DOWNLOAD_TIMEOUT_SAFETY = envPositiveFloat('DOWNLOAD_TIMEOUT_SAFETY', 4);
+const DOWNLOAD_TIMEOUT_GRACE_MS = envPositiveInt('DOWNLOAD_TIMEOUT_GRACE_MS', 60 * 1000);
+const DOWNLOAD_TIMEOUT_MIN_MS = envPositiveInt('DOWNLOAD_TIMEOUT_MIN_MS', 120 * 1000);
+const DOWNLOAD_TIMEOUT_MAX_MS = envPositiveInt('DOWNLOAD_TIMEOUT_MAX_MS', 2 * 60 * 60 * 1000);
+const DOWNLOAD_TIMEOUT_UNKNOWN_MS = envPositiveInt('DOWNLOAD_TIMEOUT_UNKNOWN_MS', DOWNLOAD_BODY_TIMEOUT_MS);
+const DOWNLOAD_STALL_TIMEOUT_MS = envPositiveInt('DOWNLOAD_STALL_TIMEOUT_MS', 120 * 1000);
+const DOWNLOAD_TIMEOUT_FIXED_MS = envPositiveInt('DOWNLOAD_TIMEOUT_MS', 0);
+
+function downloadTimeoutBudget(contentLength) {
+  const stallMs = DOWNLOAD_STALL_TIMEOUT_MS;
+  if (DOWNLOAD_TIMEOUT_FIXED_MS > 0) {
+    return { overallMs: DOWNLOAD_TIMEOUT_FIXED_MS, stallMs, expectedMs: null, floorMbps: DOWNLOAD_FLOOR_MBPS };
+  }
+  const bytes = Number(contentLength);
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return { overallMs: DOWNLOAD_TIMEOUT_UNKNOWN_MS, stallMs, expectedMs: null, floorMbps: DOWNLOAD_FLOOR_MBPS };
+  }
+  const expectedMs = (bytes / (DOWNLOAD_FLOOR_MBPS * 1e6 / 8)) * 1000;
+  const dynamicMs = Math.ceil(expectedMs * DOWNLOAD_TIMEOUT_SAFETY) + DOWNLOAD_TIMEOUT_GRACE_MS;
+  const overallMs = Math.min(DOWNLOAD_TIMEOUT_MAX_MS, Math.max(DOWNLOAD_TIMEOUT_MIN_MS, dynamicMs));
+  return { overallMs, stallMs, expectedMs: Math.round(expectedMs), floorMbps: DOWNLOAD_FLOOR_MBPS };
+}
+
 // Optional proxy support
 let proxyAgent = null;
 
@@ -372,4 +414,5 @@ module.exports = {
   getProxyStatus,
   MIRRORS,
   LIBGEN_BASE,
+  downloadTimeoutBudget,
 };
